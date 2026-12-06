@@ -71,9 +71,10 @@ E and N below 2^31, and every tensor a launch addresses below
 ``_SEG_MAX_BYTES`` (2^34 bytes; one launch is verified on trn2 well past
 2^32 bytes, #141). A call wider than that splits the feature axis into
 chunks, one launch per chunk over the same plan: columns are independent, so
-the result is bitwise equal to one launch. The chunks are copied into one
-preallocated output, never joined with a device ``torch.cat``, which is wrong
-past 2^32 bytes at LNC=1 on trn2 (#150). Device aten is no fallback at
+the result is bitwise equal to one launch. The chunks are joined one row
+block of at most 2^31 bytes at a time into a preallocated output, never with
+one device ``torch.cat`` past that, which is wrong past 2^32 bytes at LNC=1
+on trn2 (#150). Device aten is no fallback at
 these sizes (its ``index_add_`` / ``index_select`` fail on trn2 at 4.7e9
 bytes), and E below 2^31 means a single column always fits, so size alone
 never sends an fp32 call to the pytorch path.
@@ -94,7 +95,7 @@ import math
 
 import torch
 
-from ._cat import row_blocks
+from ._cat import cat_into, row_blocks
 from .nki import dispatch as _d
 from .nki.kernels import _SEG_CHUNK, _SEG_GROUP, _SEG_P, _SEG_PROGRAMS, _SEG_PSUM_N, _gather_split
 
@@ -108,10 +109,11 @@ _INT32_MAX = 2**31 - 1
 # power-of-two boundary, 2^34 bytes (2^32 fp32 elements); a 1.7e10-byte
 # operand no longer fits one logical core at LNC=2.
 _SEG_MAX_BYTES = 2**34
-# A split call copies column chunks in and out of the full-width tensors one
-# row block of at most this many bytes at a time: device aten copies a column
-# slice of a view spanning more than 2^32 bytes about 170x slower (2.0 s
-# against 12 ms at 229376 x 5120 fp32, #141).
+# A split call cuts each chunk's input from row blocks of at most this many
+# bytes of the full-width input (device aten copies a column slice of a view
+# spanning more than 2^32 bytes about 170x slower, 2.0 s against 12 ms at
+# 229376 x 5120 fp32, #141), and joins the chunks' outputs one row block of
+# at most this many bytes of the output at a time (#150).
 _SEG_SLICE_BYTES = 2**31
 
 
@@ -449,16 +451,24 @@ def _kernel_launches(op_name: str, x: torch.Tensor, plan: SegmentPlan, rows: int
     """`op_name` over `x`: the first `rows` rows of the kernel output, one
     launch per feature chunk (`_feature_chunk`), all with the same plan.
 
-    A split call preallocates the output once and copies each launch's
-    columns into it, one row block (`_SEG_SLICE_BYTES` of the output) at a
-    time, then drops that launch's input and output. There is no device
-    ``torch.cat``: at LNC=1 on trn2 a device ``cat`` into an output past 2^32
-    bytes writes to wrong places, its inputs included (#150,
-    aws-neuron/aws-neuron-sdk#1502). The output is row-major and each chunk a
-    column block, so a chunk cannot be one contiguous block of it; each copy
-    writes a column block of one row block, the mirror of the read that cuts
-    the chunk's input (`_column_block`). The copies move bits, so the result
-    is bitwise equal to one launch.
+    A split call runs every launch first, then joins the chunks' first `rows`
+    rows on the feature axis. An output of at most `_SEG_SLICE_BYTES` is one
+    ``torch.cat``. A larger one is preallocated and filled one row block of at
+    most `_SEG_SLICE_BYTES` at a time (`cat_into`): each block is a device
+    ``torch.cat`` of the chunks' rows ``r0:r1`` into a new tensor of at most
+    2^31 bytes, copied into the contiguous block ``out[r0:r1]``.
+
+    - No ``cat`` builds more than 2^31 bytes: at LNC=1 on trn2 a device
+      ``cat`` into an output past 2^32 bytes writes to wrong places, its
+      inputs included (#150, aws-neuron/aws-neuron-sdk#1502).
+    - No copy writes a column slice of the output. That was 520x slower than
+      0.18.0's single ``cat`` (17 s against 32.8 ms for the forced split
+      4096-atom gather, window 9 on #152); the row-block cats join the same
+      chunks in 30 ms at LNC=2 and 38 ms at LNC=1.
+    - All chunk outputs are alive until the join, so peak device memory is
+      the output plus every chunk (as in 0.18.0) plus one row block.
+
+    The copies move bits, so the result is bitwise equal to one launch.
 
     The split path is not differentiable through autograd tracking (the
     in-place copies would record one CopySlices node per block). The callers
@@ -470,15 +480,13 @@ def _kernel_launches(op_name: str, x: torch.Tensor, plan: SegmentPlan, rows: int
         raise NotImplementedError(f"trnsparse {op_name}: one feature column exceeds a launch")
     if w >= f:
         return _d.nki_segment_op(op_name, x, plan)[:rows]
-    out = x.new_empty((rows, f))
-    blocks = row_blocks(rows, f * out.element_size(), _SEG_SLICE_BYTES)
-    for c0 in range(0, f, w):
-        c1 = min(c0 + w, f)
-        part = _d.nki_segment_op(op_name, _column_block(x, c0, c1), plan)
-        for r0, r1 in blocks:
-            out[r0:r1, c0:c1].copy_(part[r0:r1])
-        del part
-    return out
+    parts = [
+        _d.nki_segment_op(op_name, _column_block(x, c0, min(c0 + w, f)), plan)[:rows]
+        for c0 in range(0, f, w)
+    ]
+    if rows * f * parts[0].element_size() <= _SEG_SLICE_BYTES:
+        return torch.cat(parts, dim=1)
+    return cat_into(parts[0].new_empty((rows, f)), parts, 1, _SEG_SLICE_BYTES)
 
 
 def _kernel_segment_sum(m: torch.Tensor, plan: SegmentPlan) -> torch.Tensor:

@@ -1,8 +1,10 @@
 """`trnsparse._cat`: concatenation without one device ``torch.cat`` past 2^32 bytes (#150).
 
-The bound is patched down so the block path runs at test sizes: the result
-must equal ``torch.cat`` bit for bit, in dtype, shape and gradients, and the
-block path must not call ``torch.cat``.
+The bounds are patched down so the block path runs at test sizes: the result
+must equal ``torch.cat`` bit for bit, in dtype, shape and gradients. On the
+block path every ``torch.cat`` builds at most `_SLICE_BYTES`, and every copy
+writes a contiguous block of the output, never a column slice (the slow
+device write of trnsparse#152, window 9).
 """
 
 from __future__ import annotations
@@ -16,17 +18,32 @@ from trnsparse import _cat
 
 @pytest.fixture
 def block_path(monkeypatch):
-    """Every non-empty cat takes the block path, in 3-row blocks, without torch.cat."""
+    """Every non-empty cat takes the block path, in blocks of `_SLICE_BYTES`
+    (48 bytes unless a test sets it). `run` fails any torch.cat past
+    `_SLICE_BYTES` and any copy into a non-contiguous view; it returns the
+    result and the output bytes of each torch.cat."""
     monkeypatch.setattr(_cat, "_CAT_MAX_BYTES", 0)
-    real = torch.cat
-
-    def forbid(*a, **k):
-        raise AssertionError("torch.cat on the block path")
+    monkeypatch.setattr(_cat, "_SLICE_BYTES", 48)
+    real, real_copy = torch.cat, torch.Tensor.copy_
 
     def run(fn, *a, **k):
+        cats = []
+
+        def cat(*ca, **ck):
+            out = real(*ca, **ck)
+            nbytes = out.numel() * out.element_size()
+            assert nbytes <= _cat._SLICE_BYTES, f"torch.cat of {nbytes} bytes on the block path"
+            cats.append(nbytes)
+            return out
+
+        def copy_(self, src, *ca, **ck):
+            assert self.is_contiguous(), f"copy into a non-contiguous {tuple(self.shape)} view"
+            return real_copy(self, src, *ca, **ck)
+
         with monkeypatch.context() as mp:
-            mp.setattr(torch, "cat", forbid)
-            return fn(*a, **k)
+            mp.setattr(torch, "cat", cat)
+            mp.setattr(torch.Tensor, "copy_", copy_)
+            return fn(*a, **k), cats
 
     return real, run
 
@@ -48,21 +65,27 @@ def _parts(shape_fn, sizes, dtype=torch.float32, seed=0):
         (lambda k: (k, 4, 3), 0),
     ],
 )
-def test_cat_bitwise(monkeypatch, block_path, shape_fn, dim):
+@pytest.mark.parametrize("slice_bytes", [1008, 100, 8])
+def test_cat_bitwise(monkeypatch, block_path, shape_fn, dim, slice_bytes):
+    # 1008 bytes: several rows per block; 100 and 8: some or all rows are wider
+    # than a block, so each such row is filled as its own cat along dim - 1.
     real, run = block_path
-    monkeypatch.setattr(_cat, "_SLICE_BYTES", 3 * 4 * 7 * 4 * 3)  # a few rows per copy
+    monkeypatch.setattr(_cat, "_SLICE_BYTES", slice_bytes)
     parts = _parts(shape_fn, (4, 0, 9, 1))
-    got = run(_cat.cat, parts, dim)
+    got, cats = run(_cat.cat, parts, dim)
     ref = real(parts, dim)
     assert got.shape == ref.shape and got.dtype == ref.dtype and got.is_contiguous()
     assert torch.equal(got, ref)
+    if dim % len(ref.shape) == 0:
+        assert cats == []  # contiguous row-block copies only
 
 
 def test_cat_promotes_like_torch(block_path):
     real, run = block_path
     a = torch.arange(6, dtype=torch.int32).reshape(2, 3)
     b = torch.randn(2, 2, dtype=torch.float64)
-    got = run(_cat.cat, [a, b], 1)
+    got, cats = run(_cat.cat, [a, b], 1)
+    assert cats == [40, 40]  # one 5-wide fp64 row per block
     assert got.dtype == torch.float64 and torch.equal(got, real([a, b], 1))
 
 
@@ -70,7 +93,8 @@ def test_cat_complex_parts(block_path):
     # `[Re B | Im B]` as the complex BSR SpMM and kernel_matmul build it.
     real, run = block_path
     B = torch.randn(13, 5, dtype=torch.complex64)
-    assert torch.equal(run(_cat.cat, [B.real, B.imag], 1), real([B.real, B.imag], 1))
+    got, cats = run(_cat.cat, [B.real, B.imag], 1)
+    assert torch.equal(got, real([B.real, B.imag], 1)) and cats == [40] * 13
 
 
 def test_cat_shape_mismatch_raises(block_path):
@@ -84,11 +108,11 @@ def test_cat_gradients(block_path):
     a = torch.randn(4, 3, dtype=torch.float64, requires_grad=True)
     b = torch.randn(4, 2, dtype=torch.float64, requires_grad=True)
     c = torch.randn(4, 1, dtype=torch.float64)
-    assert run(gradcheck, lambda x, y: _cat.cat([x, y, c], 1), (a, b))
-    assert run(gradgradcheck, lambda x, y: _cat.cat([x, c, y], 1), (a, b))
+    assert run(gradcheck, lambda x, y: _cat.cat([x, y, c], 1), (a, b))[0]
+    assert run(gradgradcheck, lambda x, y: _cat.cat([x, c, y], 1), (a, b))[0]
     # Mixed dtypes: each input's gradient comes back in its own dtype.
     f = torch.randn(4, 3, dtype=torch.float32, requires_grad=True)
-    out = run(_cat.cat, [f, b], 1)
+    out, _ = run(_cat.cat, [f, b], 1)
     out.sum().backward()
     assert f.grad.dtype == torch.float32 and torch.equal(f.grad, torch.ones(4, 3))
 
@@ -96,8 +120,8 @@ def test_cat_gradients(block_path):
 def test_stack_bitwise(block_path):
     real, run = block_path
     rows = [torch.arange(5), torch.arange(5, 10)]
-    assert torch.equal(run(_cat.stack, rows), torch.stack(rows))
-    assert torch.equal(run(_cat.stack, rows, 1), torch.stack(rows, 1))
+    assert torch.equal(run(_cat.stack, rows)[0], torch.stack(rows))
+    assert torch.equal(run(_cat.stack, rows, 1)[0], torch.stack(rows, 1))
 
 
 def test_small_cat_is_torch_cat(monkeypatch):

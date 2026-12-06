@@ -119,6 +119,11 @@ def test_segment_sum_gather_at_exemplar_shapes(shape, F):
         ge = torch.randn(e, F, generator=g)
         (gh,) = torch.autograd.grad(got, hd, ge.to(DEV))
         assert _rel(gh, _ref_segsum(ge, idx, n)) <= 2e-5
+        # Free this index's device tensors before the next one: at 1728 x 5120
+        # each edge operand is 2 GB, and at LNC=1 the leftovers ran a physical
+        # core out of device memory (window 9 on #152).
+        del md, out, gm, hd, got, gh
+        gc.collect()
 
 
 def test_force_assembly_1728():
@@ -199,18 +204,31 @@ def test_more_than_2_24_edges():
     assert torch.equal(gm.cpu(), go[idx])  # edge ids above 2^24 gathered exactly
 
 
-def _run_pair(idx, n, F, plan, g, check_inputs=False):
+def _run_pair(idx, n, F, plan, g, check_inputs=False, release_sum_input=False):
     """segment_sum, its grad, gather and its grad on the device (host results).
     With `check_inputs`, the device inputs are re-read afterwards and must be
-    unchanged (the device cat of #150 overwrote its inputs)."""
+    unchanged (the device cat of #150 overwrote its inputs).
+
+    With `release_sum_input`, segment_sum's device input is checked right
+    after the forward and its storage then released (``md.data``), before the
+    backward runs. The backward is a gather of the cotangent and never reads
+    the input. At 4096 atoms a split gather holds its 4.7e9-byte output and
+    every chunk (another 4.7e9 bytes) at once (#152); with the input on top
+    that is about 16 GB, more than one physical core's share of the chip's
+    96 GiB at LNC=1."""
     e = idx.numel()
     idx_d = idx.to(DEV)
     m, go = torch.randn(e, F, generator=g), torch.randn(n, F, generator=g)
     md = m.to(DEV).requires_grad_(True)
     out = trnsparse.segment_sum(md, idx_d, n, plan=plan)
+    if release_sum_input:
+        if check_inputs:
+            assert torch.equal(md.detach().cpu(), m), "segment_sum changed its input"
+        md.data = md.data.new_empty(0)
+        gc.collect()
     (gm,) = torch.autograd.grad(out, md, go.to(DEV))
     res = {"sum": out.detach().cpu(), "gm": gm.cpu()}
-    if check_inputs:
+    if check_inputs and not release_sum_input:
         assert torch.equal(md.detach().cpu(), m), "segment_sum changed its input"
     del md, out, gm
     gc.collect()  # the 4096-atom case needs the device memory back
@@ -262,13 +280,18 @@ def test_4096_atoms_layer1_one_launch_and_split(monkeypatch):
     blocks) gives the same bits.
 
     The device regression test for #150: run it at NEURON_LOGICAL_NC_CONFIG=1.
-    Through 0.18.0 the split joined its chunks with a device torch.cat into
+    Through 0.18.0 the split joined its chunks with one device torch.cat into
     the 4.7e9-byte gather output, which at LNC=1 is wrong in 63 % of the
     elements and overwrites its inputs (aws-neuron/aws-neuron-sdk#1502). The
-    split now copies each launch's columns into one preallocated output; no
-    device torch.cat above 2^32 bytes may run, and the inputs stay intact. A
-    split call runs through the autograd.Function pair, so its backward
-    launches are split (and counted) too."""
+    split now joins them one row block at a time (#152): each block a device
+    torch.cat of at most 2^31 bytes, copied into a contiguous block of the
+    output. No device torch.cat above 2^32 bytes may run (checked before it
+    runs), the ones that do run build at most 2^31 bytes, and the inputs stay
+    intact. A split call runs through the autograd.Function pair, so its
+    backward launches are split (and counted) too. The split half releases
+    segment_sum's input before its backward (`_run_pair`), so the peak is the
+    split gather's output, chunks and one row block, about 11.6 GB: the same
+    join fit at LNC=1 in window 9's aten probe."""
     seg = trnsparse.segment
     _no_pytorch_path(monkeypatch)
     calls = []
@@ -289,16 +312,33 @@ def test_4096_atoms_layer1_one_launch_and_split(monkeypatch):
     calls.clear()
     monkeypatch.setattr(seg, "_SEG_MAX_BYTES", 2**31)
     real_cat = torch.cat
+    dev_cats = []
 
     def cat(tensors, *a, **k):  # checked before it runs: the bad cat corrupts its inputs
         nbytes = sum(t.numel() * t.element_size() for t in tensors)
         on_dev = any(t.device.type == DEV for t in tensors)
         assert not on_dev or nbytes <= 2**32, f"device torch.cat of {nbytes} bytes"
+        if on_dev:
+            dev_cats.append(nbytes)
         return real_cat(tensors, *a, **k)
 
     monkeypatch.setattr(torch, "cat", cat)
-    split, _ = _run_pair(rcv, n, 5120, plan, torch.Generator().manual_seed(2), check_inputs=True)
+    split, _ = _run_pair(
+        rcv,
+        n,
+        5120,
+        plan,
+        torch.Generator().manual_seed(2),
+        check_inputs=True,
+        release_sum_input=True,
+    )
     assert calls == [2048, 2048, 1024] * 4
+    # Each (E, 5120) gather output, forward and segment_sum's backward, is
+    # one cat per row block (three at the default 2^31 bytes: 104857 +
+    # 104857 + 19662 rows); each (N, 5120) sum output is one cat.
+    blocks = len(trnsparse._cat.row_blocks(e, 5120 * 4, seg._SEG_SLICE_BYTES))
+    assert len(dev_cats) == 2 + 2 * blocks, dev_cats
+    assert max(dev_cats) <= seg._SEG_SLICE_BYTES <= 2**31, dev_cats
     for k, v in one.items():
         assert torch.equal(v, split[k]), k
 
@@ -439,6 +479,13 @@ def test_timing_vs_aten(E):
             except Exception as exc:  # noqa: BLE001 - a device aten failure is a result
                 row["error"] = f"{type(exc).__name__}: {exc}"[:200]
             rows.append(row)
+            # Free each candidate's outputs (up to 2 GB each) before the next
+            # one runs: at LNC=1 the leftovers ran a physical core out of
+            # device memory (window 9 on #152).
+            out = again = None
+            gc.collect()
+        del md, h, cands, gcands, fn
+        gc.collect()
     for r in rows:
         print(json.dumps(r))
     path = os.environ.get("TRNSPARSE_SEG_BENCH_JSON")

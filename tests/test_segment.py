@@ -724,34 +724,50 @@ def test_split_call_matches_independent_reference(monkeypatch, kernel_route):
     assert torch.equal(ts.gather(h, idx), h[idx])
 
 
-def _forbid_cat(monkeypatch):
-    """torch.cat that fails: a split call assembles its chunks without it (#150)."""
+def _guard_join(monkeypatch, limit):
+    """A split call joins its chunks with no torch.cat past `limit` bytes (#150:
+    device cat past 2^32 bytes is wrong at LNC=1 on trn2) and no copy into a
+    non-contiguous view (a column slice of the output, 520x slower on trn2,
+    window 9 on #152). Returns the output bytes of each torch.cat."""
+    cats = []
+    real_cat, real_copy = torch.cat, torch.Tensor.copy_
 
     def cat(*a, **k):
-        raise AssertionError("torch.cat in a feature-split call")
+        out = real_cat(*a, **k)
+        nbytes = out.numel() * out.element_size()
+        assert nbytes <= limit, f"torch.cat of {nbytes} bytes in a feature-split call"
+        cats.append(nbytes)
+        return out
+
+    def copy_(self, src, *a, **k):
+        assert self.is_contiguous(), f"copy into a non-contiguous {tuple(self.shape)} view"
+        return real_copy(self, src, *a, **k)
 
     monkeypatch.setattr(torch, "cat", cat)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy_)
+    return cats
 
 
 @pytest.mark.parametrize("route", ["cpu", "native"])
-def test_split_preallocates_output_bitwise(monkeypatch, kernel_route, route):
-    # #150: device torch.cat into an output past 2^32 bytes is wrong at LNC=1
-    # on trn2. A forced split (2048 + 2048 + 1024 columns, 700-row blocks)
-    # copies each launch's columns into one preallocated output, with no
-    # torch.cat at all, and is bitwise equal to one launch: forward and both
-    # backwards. On the native route the split call runs through the
-    # autograd.Function pair, so its backward launches are split too.
+def test_split_joins_row_blocks_bitwise(monkeypatch, kernel_route, route):
+    # #150 / window 9 on #152: a forced split (2048 + 2048 + 1024 columns,
+    # 700-row blocks) joins its chunks one row block at a time, each a
+    # torch.cat of at most one block copied into a contiguous block of the
+    # output, and is bitwise equal to one launch: forward and both backwards.
+    # On the native route the split call runs through the autograd.Function
+    # pair, so its backward launches are split too.
     idx, _ = _graph(216, 3000, seed=150)
     plan = ts.segment_plan(idx, 216)
     one = _sum_gather_and_grads(idx, 216, 5120, plan, seed=150)
     assert [w for _, w in kernel_route] == [5120] * 4
     monkeypatch.setattr(dispatch, "_dispatch_path", route)
     monkeypatch.setattr(seg, "_SEG_MAX_BYTES", seg._launch_rows(3000, 216) * 4 * 3000)
-    monkeypatch.setattr(seg, "_SEG_SLICE_BYTES", 5120 * 4 * 700)
+    row = 5120 * 4
+    monkeypatch.setattr(seg, "_SEG_SLICE_BYTES", row * 700)
     assert dispatch._native_path() == (route == "native")
     kernel_route.clear()
     with monkeypatch.context() as mp:
-        _forbid_cat(mp)
+        cats = _guard_join(mp, row * 700)
         split = _sum_gather_and_grads(idx, 216, 5120, plan, seed=150)
     assert [w for _, w in kernel_route] == [2048, 2048, 1024] * 4
     assert [op for op, _ in kernel_route[::3]] == [
@@ -760,8 +776,12 @@ def test_split_preallocates_output_bitwise(monkeypatch, kernel_route, route):
         "gather_rows",
         "segment_sum_tiles",
     ]
+    # Sum outputs (216 rows) are one cat; gather outputs (3000 rows) are five
+    # 700-row blocks.
+    gather_blocks = [row * r for r in (700, 700, 700, 700, 200)]
+    assert cats == [row * 216, *gather_blocks, *gather_blocks, row * 216]
     for a, b in zip(one, split, strict=True):
-        assert a.is_contiguous() and torch.equal(a, b)
+        assert b.is_contiguous() and torch.equal(a, b)
 
 
 def test_split_does_not_touch_its_input(monkeypatch, kernel_route):
