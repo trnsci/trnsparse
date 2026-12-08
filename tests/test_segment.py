@@ -800,6 +800,15 @@ def test_split_does_not_touch_its_input(monkeypatch, kernel_route):
     assert rel(out, onehot_fp64(m, idx, 216)) <= 1e-6
 
 
+def test_default_row_block_bound():
+    # Window 10 on #152: with 2^31-byte row blocks the forced-split 4096-atom
+    # gather was 36x slower than 0.18.0 on trn2 (failed 2 GiB allocations,
+    # #154); with 2^29 it measured 1.40x. Its (229376, 5120) fp32 output
+    # joins in nine blocks.
+    assert seg._SEG_SLICE_BYTES == ts._cat._SLICE_BYTES == 2**29
+    assert len(ts._cat.row_blocks(229376, 5120 * 4, seg._SEG_SLICE_BYTES)) == 9
+
+
 # ── padding mask (#141) ──────────────────────────────────────────────────────
 
 

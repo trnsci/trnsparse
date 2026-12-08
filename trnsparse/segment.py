@@ -72,7 +72,7 @@ E and N below 2^31, and every tensor a launch addresses below
 2^32 bytes, #141). A call wider than that splits the feature axis into
 chunks, one launch per chunk over the same plan: columns are independent, so
 the result is bitwise equal to one launch. The chunks are joined one row
-block of at most 2^31 bytes at a time into a preallocated output, never with
+block of at most 2^29 bytes at a time into a preallocated output, never with
 one device ``torch.cat`` past that, which is wrong past 2^32 bytes at LNC=1
 on trn2 (#150). Device aten is no fallback at
 these sizes (its ``index_add_`` / ``index_select`` fail on trn2 at 4.7e9
@@ -113,8 +113,10 @@ _SEG_MAX_BYTES = 2**34
 # bytes of the full-width input (device aten copies a column slice of a view
 # spanning more than 2^32 bytes about 170x slower, 2.0 s against 12 ms at
 # 229376 x 5120 fp32, #141), and joins the chunks' outputs one row block of
-# at most this many bytes of the output at a time (#150).
-_SEG_SLICE_BYTES = 2**31
+# at most this many bytes of the output at a time (#150). 2^29, not 2^31:
+# see `_kernel_launches` (2^31-byte blocks made the split 36x slower on trn2,
+# window 10 on #152; #154).
+_SEG_SLICE_BYTES = 2**29
 
 
 def _launch_rows(e: int, n: int) -> int:
@@ -456,15 +458,22 @@ def _kernel_launches(op_name: str, x: torch.Tensor, plan: SegmentPlan, rows: int
     ``torch.cat``. A larger one is preallocated and filled one row block of at
     most `_SEG_SLICE_BYTES` at a time (`cat_into`): each block is a device
     ``torch.cat`` of the chunks' rows ``r0:r1`` into a new tensor of at most
-    2^31 bytes, copied into the contiguous block ``out[r0:r1]``.
+    2^29 bytes, copied into the contiguous block ``out[r0:r1]``.
 
-    - No ``cat`` builds more than 2^31 bytes: at LNC=1 on trn2 a device
+    - No ``cat`` builds more than 2^29 bytes: at LNC=1 on trn2 a device
       ``cat`` into an output past 2^32 bytes writes to wrong places, its
       inputs included (#150, aws-neuron/aws-neuron-sdk#1502).
     - No copy writes a column slice of the output. That was 520x slower than
       0.18.0's single ``cat`` (17 s against 32.8 ms for the forced split
-      4096-atom gather, window 9 on #152); the row-block cats join the same
-      chunks in 30 ms at LNC=2 and 38 ms at LNC=1.
+      4096-atom gather, window 9 on #152); in window 9's aten probe the
+      row-block cats joined the same chunks in 30 ms at LNC=2 and 38 ms at
+      LNC=1.
+    - The blocks are 2^29 bytes, not 2^31. With 2^31-byte blocks the forced
+      split 4096-atom gather took 1.17 s against 0.18.0's 32.2 ms: its 2 GiB
+      block allocations failed with NRT_RESOURCE and were retried, while an
+      earlier call's device tensors stayed pinned until the cyclic GC ran
+      (#154). With 2^29-byte blocks it takes 45 ms (1.40x) at LNC=2 and 63 ms
+      at LNC=1, exact (window 10 on #152).
     - All chunk outputs are alive until the join, so peak device memory is
       the output plus every chunk (as in 0.18.0) plus one row block.
 

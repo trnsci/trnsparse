@@ -35,15 +35,17 @@ into (E, 5120), each method checked bitwise against the host join with the
 chunks re-read afterwards (``--methods``):
 
 - ``catblock``: ``out[r0:r1].copy_(torch.cat([p[r0:r1] ...], 1))`` per row
-  block of at most 2^31 bytes (the PR's join, ``trnsparse._cat.cat_into``;
-  ``--slice-bytes`` sets the block);
+  block of at most the tree's ``_SEG_SLICE_BYTES`` (2^29 bytes on the PR; the
+  PR's join, ``trnsparse._cat.cat_into``; ``--slice-bytes`` sets the block);
 - ``catblock_out``: ``torch.cat([p[r0:r1] ...], 1, out=out[r0:r1])``, the
   same blocks with no intermediate tensor (one pass less, unmeasured);
 - ``fullcat``: ``torch.cat(parts, 1)`` (0.18.0's join; not run at LNC=1,
   where it is #1502).
 
 ``--slice-bytes`` sets the tree's ``_SEG_SLICE_BYTES`` (row blocks of the
-input cut and, on the PR, of the join) for the ops section.
+input cut and, on the PR, of the join) for the ops section. The PR's default
+is 2^29 bytes: at 2^31 the split ``gather`` was 36x slower than 0.18.0's
+(window 10 on #152, #154).
 
 ``--device cpu`` with small ``--atoms`` / ``--edges`` is a plumbing check
 off the device (the CPU route has no feature split).
@@ -96,7 +98,7 @@ from trnsparse.nki import dispatch as _d
 DEV = ARGS.device
 if ARGS.slice_bytes:
     seg._SEG_SLICE_BYTES = ARGS.slice_bytes
-SLICE = ARGS.slice_bytes or SPLIT_BYTES
+SLICE = seg._SEG_SLICE_BYTES
 LNC = os.environ.get("NEURON_LOGICAL_NC_CONFIG", "default")
 
 

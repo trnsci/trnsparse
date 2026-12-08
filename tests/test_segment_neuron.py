@@ -284,14 +284,14 @@ def test_4096_atoms_layer1_one_launch_and_split(monkeypatch):
     the 4.7e9-byte gather output, which at LNC=1 is wrong in 63 % of the
     elements and overwrites its inputs (aws-neuron/aws-neuron-sdk#1502). The
     split now joins them one row block at a time (#152): each block a device
-    torch.cat of at most 2^31 bytes, copied into a contiguous block of the
+    torch.cat of at most 2^29 bytes, copied into a contiguous block of the
     output. No device torch.cat above 2^32 bytes may run (checked before it
-    runs), the ones that do run build at most 2^31 bytes, and the inputs stay
+    runs), the ones that do run build at most 2^29 bytes, and the inputs stay
     intact. A split call runs through the autograd.Function pair, so its
     backward launches are split (and counted) too. The split half releases
     segment_sum's input before its backward (`_run_pair`), so the peak is the
-    split gather's output, chunks and one row block, about 11.6 GB: the same
-    join fit at LNC=1 in window 9's aten probe."""
+    split gather's output, chunks and one row block, about 10.0 GB (11.6 GB
+    with 2^31-byte blocks, which fit at LNC=1 in window 9's aten probe)."""
     seg = trnsparse.segment
     _no_pytorch_path(monkeypatch)
     calls = []
@@ -334,11 +334,11 @@ def test_4096_atoms_layer1_one_launch_and_split(monkeypatch):
     )
     assert calls == [2048, 2048, 1024] * 4
     # Each (E, 5120) gather output, forward and segment_sum's backward, is
-    # one cat per row block (three at the default 2^31 bytes: 104857 +
-    # 104857 + 19662 rows); each (N, 5120) sum output is one cat.
+    # one cat per row block (nine at the default 2^29 bytes: 8 x 26214 +
+    # 19664 rows); each (N, 5120) sum output is one cat.
     blocks = len(trnsparse._cat.row_blocks(e, 5120 * 4, seg._SEG_SLICE_BYTES))
     assert len(dev_cats) == 2 + 2 * blocks, dev_cats
-    assert max(dev_cats) <= seg._SEG_SLICE_BYTES <= 2**31, dev_cats
+    assert max(dev_cats) <= seg._SEG_SLICE_BYTES <= 2**29, dev_cats
     for k, v in one.items():
         assert torch.equal(v, split[k]), k
 

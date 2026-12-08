@@ -23,6 +23,13 @@ column-block writes (about 1.9 s each) and 30 ms (LNC=2) / 38 ms (LNC=1) as
 row-block cats, bitwise exact with the inputs intact (trnsparse#152,
 window 9; #141). The values are the inputs' bits either way. The backward
 hands each input its slice of the cotangent, as ``torch.cat``'s does.
+
+The blocks are 2^29 bytes. With 2^31-byte blocks the forced-split 4096-atom
+``gather`` took 36x as long as 0.18.0's on trn2: each call's 2 GiB block
+allocations failed with NRT_RESOURCE and were retried, about 1.1 s per call,
+while an earlier call's device tensors stayed pinned until the cyclic GC ran
+(#154). With 2^29-byte blocks it is 1.40x (45 ms against 32 ms at LNC=2,
+window 10 on #152).
 """
 
 from __future__ import annotations
@@ -33,8 +40,9 @@ import torch
 
 # Largest output (bytes) built with one `torch.cat`.
 _CAT_MAX_BYTES = 2**32
-# Largest block (bytes of the output's rows) one copy writes or one cat builds.
-_SLICE_BYTES = 2**31
+# Largest block (bytes of the output's rows) one copy writes or one cat builds
+# (2^29, not 2^31: see the module docstring and #154).
+_SLICE_BYTES = 2**29
 
 
 def row_blocks(rows: int, row_bytes: int, limit: int | None = None) -> list[tuple[int, int]]:
