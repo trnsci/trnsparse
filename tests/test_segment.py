@@ -724,6 +724,91 @@ def test_split_call_matches_independent_reference(monkeypatch, kernel_route):
     assert torch.equal(ts.gather(h, idx), h[idx])
 
 
+def _guard_join(monkeypatch, limit):
+    """A split call joins its chunks with no torch.cat past `limit` bytes (#150:
+    device cat past 2^32 bytes is wrong at LNC=1 on trn2) and no copy into a
+    non-contiguous view (a column slice of the output, 520x slower on trn2,
+    window 9 on #152). Returns the output bytes of each torch.cat."""
+    cats = []
+    real_cat, real_copy = torch.cat, torch.Tensor.copy_
+
+    def cat(*a, **k):
+        out = real_cat(*a, **k)
+        nbytes = out.numel() * out.element_size()
+        assert nbytes <= limit, f"torch.cat of {nbytes} bytes in a feature-split call"
+        cats.append(nbytes)
+        return out
+
+    def copy_(self, src, *a, **k):
+        assert self.is_contiguous(), f"copy into a non-contiguous {tuple(self.shape)} view"
+        return real_copy(self, src, *a, **k)
+
+    monkeypatch.setattr(torch, "cat", cat)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy_)
+    return cats
+
+
+@pytest.mark.parametrize("route", ["cpu", "native"])
+def test_split_joins_row_blocks_bitwise(monkeypatch, kernel_route, route):
+    # #150 / window 9 on #152: a forced split (2048 + 2048 + 1024 columns,
+    # 700-row blocks) joins its chunks one row block at a time, each a
+    # torch.cat of at most one block copied into a contiguous block of the
+    # output, and is bitwise equal to one launch: forward and both backwards.
+    # On the native route the split call runs through the autograd.Function
+    # pair, so its backward launches are split too.
+    idx, _ = _graph(216, 3000, seed=150)
+    plan = ts.segment_plan(idx, 216)
+    one = _sum_gather_and_grads(idx, 216, 5120, plan, seed=150)
+    assert [w for _, w in kernel_route] == [5120] * 4
+    monkeypatch.setattr(dispatch, "_dispatch_path", route)
+    monkeypatch.setattr(seg, "_SEG_MAX_BYTES", seg._launch_rows(3000, 216) * 4 * 3000)
+    row = 5120 * 4
+    monkeypatch.setattr(seg, "_SEG_SLICE_BYTES", row * 700)
+    assert dispatch._native_path() == (route == "native")
+    kernel_route.clear()
+    with monkeypatch.context() as mp:
+        cats = _guard_join(mp, row * 700)
+        split = _sum_gather_and_grads(idx, 216, 5120, plan, seed=150)
+    assert [w for _, w in kernel_route] == [2048, 2048, 1024] * 4
+    assert [op for op, _ in kernel_route[::3]] == [
+        "segment_sum_tiles",
+        "gather_rows",
+        "gather_rows",
+        "segment_sum_tiles",
+    ]
+    # Sum outputs (216 rows) are one cat; gather outputs (3000 rows) are five
+    # 700-row blocks.
+    gather_blocks = [row * r for r in (700, 700, 700, 700, 200)]
+    assert cats == [row * 216, *gather_blocks, *gather_blocks, row * 216]
+    for a, b in zip(one, split, strict=True):
+        assert b.is_contiguous() and torch.equal(a, b)
+
+
+def test_split_does_not_touch_its_input(monkeypatch, kernel_route):
+    # The device cat of #150 also overwrote its inputs. The split call reads
+    # its input only.
+    idx, g = _graph(216, 3000, seed=151)
+    monkeypatch.setattr(seg, "_SEG_MAX_BYTES", seg._launch_rows(3000, 216) * 4 * 3000)
+    monkeypatch.setattr(seg, "_SEG_SLICE_BYTES", 5120 * 4 * 700)
+    m = torch.randn(3000, 5120, generator=g)
+    h = torch.randn(216, 5120, generator=g)
+    m0, h0 = m.clone(), h.clone()
+    out = ts.segment_sum(m, idx, 216)
+    got = ts.gather(h, idx)
+    assert torch.equal(m, m0) and torch.equal(h, h0)
+    assert torch.equal(got, h[idx])
+    assert rel(out, onehot_fp64(m, idx, 216)) <= 1e-6
+
+
+def test_default_row_block_bound():
+    # Window 10 on #152: with 2^31-byte row blocks the forced-split 4096-atom
+    # gather was 36x slower than 0.18.0 on trn2 (failed 2 GiB allocations,
+    # #154); with 2^29 it measured 1.40x. Its (229376, 5120) fp32 output
+    # joins in nine blocks.
+    assert seg._SEG_SLICE_BYTES == ts._cat._SLICE_BYTES == 2**29
+    assert len(ts._cat.row_blocks(229376, 5120 * 4, seg._SEG_SLICE_BYTES)) == 9
+
+
 # ── padding mask (#141) ──────────────────────────────────────────────────────
 
 
