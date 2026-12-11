@@ -11,7 +11,7 @@ A cuSPARSE-equivalent for Trainium: CSR/COO formats, SpMV, SpMM, and integral sc
 ```bash
 pip install trnsparse
 
-# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.33+)
+# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.34+)
 pip install "trnsparse[torchneuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 
 # Trn1 / PyTorch-XLA lineage
