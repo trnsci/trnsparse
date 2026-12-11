@@ -28,14 +28,15 @@ def node(name, **params):
 @pytest.mark.parametrize(
     "item,cat",
     [
-        (node("test_spmv", shape=(127, 129), dtype=c64), "complex-mv"),
-        (node("test_spmv", shape=(1000, 1000), dtype=c128), "complex-mv"),
+        # SDK 2.34: complex spmv works on the device (#130).
+        (node("test_spmv", shape=(127, 129), dtype=c64), None),
+        (node("test_spmv", shape=(1000, 1000), dtype=c128), None),
         (node("test_spmv", shape=(0, 5), dtype=c128), None),
         (node("test_spmv", shape=(127, 129), dtype=f64), None),
-        (node("test_spmv_alpha_beta", alpha=1.0, beta=0.0, y_kind="vec", dtype=c128), "complex-mv"),
-        (node("test_spmv_symmetric", n=1, uplo="upper", store="full", dtype=c128), "complex-mv"),
+        (node("test_spmv_alpha_beta", alpha=1.0, beta=0.0, y_kind="vec", dtype=c128), None),
+        (node("test_spmv_symmetric", n=1, uplo="upper", store="full", dtype=c128), None),
         (node("test_spmv_symmetric", n=1, uplo="upper", store="full", dtype=f32), None),
-        (node("test_coo_duplicates_sum", dtype=c64), "complex-mv"),
+        (node("test_coo_duplicates_sum", dtype=c64), None),
         (node("test_cg_bsr", n=64, b=8, dtype=f64, precond="none"), "fp64-at-fp32"),
         (node("test_cg_bsr", n=64, b=8, dtype=f64, precond="jacobi_callable"), "fp64-at-fp32"),
         (node("test_cg_bsr", n=64, b=8, dtype=f32, precond="none"), None),
@@ -62,17 +63,17 @@ def test_summary_groups_by_category():
     def rep(nodeid, reason=None):
         return SimpleNamespace(nodeid=nodeid, when="call", wasxfail=reason)
 
-    assert _expect_category("[device-known:complex-mv] trnsci/trnsparse#130: x") == "complex-mv"
+    assert _expect_category("[device-known:fp64-at-fp32] trnsci/trnsparse#137: x") == "fp64-at-fp32"
     assert _expect_category("trnsci/trnsparse#70: autograd") == "other xfail"
     s = _expect_summary(
         {
             "passed": [rep("a"), rep("b")],
             "xfailed": [rep("c", "[device-known:fp64-at-fp32] #137: y"), rep("d", "plain")],
-            "xpassed": [rep("e", "[device-known:complex-mv] #130: x")],
+            "xpassed": [rep("e", "[device-known:screened-fp16-mask] #1: x")],
             "failed": [rep("f")],
         }
     )
     assert s["passed"] == 2
     assert s["xfailed"] == {"fp64-at-fp32": ["c"], "other xfail": ["d"]}
-    assert s["xpassed"] == {"complex-mv": ["e"]}
+    assert s["xpassed"] == {"screened-fp16-mask": ["e"]}
     assert s["new_failures"] == ["f"]
