@@ -178,10 +178,6 @@ def value_or_raise(fn, ref, dtype, tol=None):
 # conftest.py prints the per-category summary (trnsci/trnsci#35).
 
 DEVICE_KNOWN = {
-    "complex-mv": (
-        "trnsci/trnsparse#130",
-        "complex aten.mv is unsupported on the neuron device",
-    ),
     "fp64-at-fp32": (
         "trnsci/trnsparse#137",
         "device float64 computes at fp32 precision (fp64 policy, explicit nki)",
@@ -196,12 +192,8 @@ DEVICE_KNOWN = {
     ),
 }
 
-_SPMV_TESTS = {
-    "test_spmv",
-    "test_spmv_alpha_beta",
-    "test_spmv_symmetric",
-    "test_coo_duplicates_sum",
-}
+# SDK 2.34 (the floor since trnsci/trnsci#205) supports complex aten.mv on the
+# device: all 64 former `complex-mv` cases passed in window 10.5 (#130).
 _FP64_TESTS = {"test_cg_bsr_breakdown_iteration_count", "test_chebyshev_bsr_fixed_k_residual"}
 
 
@@ -211,10 +203,6 @@ def _device_known_category(node) -> str | None:
     cs = getattr(node, "callspec", None)
     p = cs.params if cs is not None else {}
     dtype = p.get("dtype")
-    if name in _SPMV_TESTS and dtype is not None and dtype.is_complex:
-        shape = p.get("shape")
-        if shape is None or min(shape) > 0:  # empty operands never reach aten.mv
-            return "complex-mv"
     if name == "test_cg_bsr":
         if p.get("precond") == "dense_inverse":
             return "harness-dense-inverse"

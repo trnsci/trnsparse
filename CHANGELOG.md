@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Device conformance: with the suite's floor at SDK 2.34 (#156), the
+  `complex-mv` `DEVICE_KNOWN` category is gone (#130). Complex `aten.mv` works
+  on the device on 2.34: all 64 complex spmv cases passed in window 10.5 at
+  LNC 2 and 1. The remaining rules match that run case for case (21 xfailed,
+  0 XPASS).
+
 ## [0.19.0] — 2026-12-11
 
 ### Changed
