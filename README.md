@@ -39,7 +39,7 @@ Suite-wide tracker: [trnsci/trnsci#1](https://github.com/trnsci/trnsci/issues/1)
 ```bash
 pip install trnsparse
 
-# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.33+)
+# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.34+)
 pip install "trnsparse[torchneuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 
 # Trn1 / PyTorch-XLA lineage
@@ -48,7 +48,7 @@ pip install "trnsparse[neuron]" --extra-index-url https://pip.repos.neuron.amazo
 
 Kernels dispatch on whichever Neuron PyTorch lineage is installed:
 
-- **TorchNeuron (native)** — Trn2/Trn3, Neuron SDK 2.33+, Python ≥ 3.12,
+- **TorchNeuron (native)** — Trn2/Trn3, Neuron SDK 2.34+, Python ≥ 3.12,
   `torch` 2.14, `torch-neuronx` 2.14.*. Each kernel is a PyTorch custom op
   (`torch.ops.trnsparse.*`) on the `neuron` device, with its backward
   attached via `register_autograd`; no `torch_xla`.

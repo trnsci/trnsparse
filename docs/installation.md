@@ -5,14 +5,14 @@
 ```bash
 pip install trnsparse
 
-# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.33+)
+# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.34+)
 pip install "trnsparse[torchneuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 
 # Trn1 / PyTorch-XLA lineage
 pip install "trnsparse[neuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 ```
 
-`[torchneuron]` pins `torch>=2.14`, `torch-neuronx>=2.14`, and `nki>=0.6`
+`[torchneuron]` pins `torch>=2.14`, `torch-neuronx>=2.14`, and `nki>=0.8.0`
 (torch-neuronx 2.14 requires Python ≥ 3.12). `[neuron]` is the XLA lineage
 (`nki>=0.3.0`, `neuronxcc>=2.24`, `torch-neuronx>=2.9`). `nki` and
 `torch-neuronx` are not on public PyPI; they ship with the Deep Learning
@@ -22,7 +22,7 @@ AMI Neuron or install from `https://pip.repos.neuron.amazonaws.com`.
 
 | Lineage | Instances | Stack | Kernel dispatch |
 |---|---|---|---|
-| TorchNeuron (native) | Trn2, Trn3 | Neuron SDK 2.33+, Python ≥ 3.12, `torch` 2.14, `torch-neuronx` 2.14.* | Each kernel is a PyTorch custom op registered with `torch_neuronx.nki_op` (`torch.ops.trnsparse.spmm_dense`, `bsr_spmm`, `screened_spmm`, `attn_stats`, `attn_out`, `attn_bwd_dq`, `attn_bwd_dkdv`, and the static-structure `bsr_spmm_static`, `attn_fwd_static`, `attn_bwd_static` that `bsr_spmm` and attention use by default), plus the composite `trnsparse::bsr_attn` / `bsr_attn_bwd`; tensors live on `device="neuron"`. Backwards are attached with `register_autograd`. |
+| TorchNeuron (native) | Trn2, Trn3 | Neuron SDK 2.34+, Python ≥ 3.12, `torch` 2.14, `torch-neuronx` 2.14.* | Each kernel is a PyTorch custom op registered with `torch_neuronx.nki_op` (`torch.ops.trnsparse.spmm_dense`, `bsr_spmm`, `screened_spmm`, `attn_stats`, `attn_out`, `attn_bwd_dq`, `attn_bwd_dkdv`, and the static-structure `bsr_spmm_static`, `attn_fwd_static`, `attn_bwd_static` that `bsr_spmm` and attention use by default), plus the composite `trnsparse::bsr_attn` / `bsr_attn_bwd`; tensors live on `device="neuron"`. Backwards are attached with `register_autograd`. |
 | PyTorch/XLA | Trn1 (also Inf2) | `torch-neuronx` 2.9 lineage, `torch_xla` | Unchanged: kernels run on the `torch_xla` device; autograd via `torch.autograd.Function` wrappers. |
 
 Selection is automatic, on the first kernel launch:
@@ -134,4 +134,4 @@ pytest tests/ -v
 
 ## Hardware compatibility
 
-NKI kernels target **Neuron SDK 2.24+** on the **Deep Learning AMI Neuron PyTorch 2.9 (Ubuntu 24.04)** AMI (XLA lineage), and Neuron SDK 2.33+ with TorchNeuron on Trn2/Trn3 (native lineage). Without Neuron hardware, trnsparse falls through to PyTorch ops on CPU/GPU — all APIs remain functional.
+NKI kernels target **Neuron SDK 2.24+** on the **Deep Learning AMI Neuron PyTorch 2.9 (Ubuntu 24.04)** AMI (XLA lineage), and Neuron SDK 2.34+ with TorchNeuron on Trn2/Trn3 (native lineage). Without Neuron hardware, trnsparse falls through to PyTorch ops on CPU/GPU — all APIs remain functional.
