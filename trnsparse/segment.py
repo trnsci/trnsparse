@@ -30,8 +30,8 @@ pytorch path needs no plan.
   ``_gather_rows_kernel`` NKI kernels, launched as the ``trnsparse::`` custom
   ops ``segment_sum_tiles`` and ``gather_rows`` on TorchNeuron. Each op
   registers the other as its backward (``register_autograd``). Other routes
-  (XLA, simulator) use a ``torch.autograd.Function`` with the same
-  backward.
+  (XLA, simulator), and feature-split calls on every route, use a
+  ``torch.autograd.Function`` with the same backward.
 
 **Summation order (NKI path, deterministic).** A plan cuts the segments into
 tiles of 128 rows and lays each tile's edges out in their stable sorted
@@ -71,7 +71,10 @@ E and N below 2^31, and every tensor a launch addresses below
 ``_SEG_MAX_BYTES`` (2^34 bytes; one launch is verified on trn2 well past
 2^32 bytes, #141). A call wider than that splits the feature axis into
 chunks, one launch per chunk over the same plan: columns are independent, so
-the result is bitwise equal to one launch. Device aten is no fallback at
+the result is bitwise equal to one launch. The chunks are joined one row
+block of at most 2^29 bytes at a time into a preallocated output, never with
+one device ``torch.cat`` past that, which is wrong past 2^32 bytes at LNC=1
+on trn2 (#150). Device aten is no fallback at
 these sizes (its ``index_add_`` / ``index_select`` fail on trn2 at 4.7e9
 bytes), and E below 2^31 means a single column always fits, so size alone
 never sends an fp32 call to the pytorch path.
@@ -92,6 +95,7 @@ import math
 
 import torch
 
+from ._cat import cat_into, row_blocks
 from .nki import dispatch as _d
 from .nki.kernels import _SEG_CHUNK, _SEG_GROUP, _SEG_P, _SEG_PROGRAMS, _SEG_PSUM_N, _gather_split
 
@@ -105,10 +109,14 @@ _INT32_MAX = 2**31 - 1
 # power-of-two boundary, 2^34 bytes (2^32 fp32 elements); a 1.7e10-byte
 # operand no longer fits one logical core at LNC=2.
 _SEG_MAX_BYTES = 2**34
-# Column chunks are cut from row blocks of at most this many bytes: device
-# aten copies a column slice of a view spanning more than 2^32 bytes about
-# 170x slower (2.0 s against 12 ms at 229376 x 5120 fp32, #141).
-_SEG_SLICE_BYTES = 2**31
+# A split call cuts each chunk's input from row blocks of at most this many
+# bytes of the full-width input (device aten copies a column slice of a view
+# spanning more than 2^32 bytes about 170x slower, 2.0 s against 12 ms at
+# 229376 x 5120 fp32, #141), and joins the chunks' outputs one row block of
+# at most this many bytes of the output at a time (#150). 2^29, not 2^31:
+# see `_kernel_launches` (2^31-byte blocks made the split 36x slower on trn2,
+# window 10 on #152; #154).
+_SEG_SLICE_BYTES = 2**29
 
 
 def _launch_rows(e: int, n: int) -> int:
@@ -424,24 +432,70 @@ def _torch_gather(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     return h.index_select(0, idx.to(h.device))
 
 
+def _one_launch(e: int, n: int, f: int) -> bool:
+    """True when an (E, N, F) call is one kernel launch (no feature split)."""
+    return _feature_chunk(e, n, f) >= f
+
+
+def _column_block(x: torch.Tensor, c0: int, c1: int) -> torch.Tensor:
+    """Columns ``c0:c1`` of 2-D ``x`` as a new contiguous tensor, copied one
+    row block of ``x`` (`_SEG_SLICE_BYTES`) at a time."""
+    blocks = row_blocks(x.shape[0], x.shape[1] * x.element_size(), _SEG_SLICE_BYTES)
+    if len(blocks) == 1:
+        return x[:, c0:c1].contiguous()
+    c = x.new_empty((x.shape[0], c1 - c0))
+    for r0, r1 in blocks:
+        c[r0:r1].copy_(x[r0:r1, c0:c1])
+    return c
+
+
 def _kernel_launches(op_name: str, x: torch.Tensor, plan: SegmentPlan, rows: int) -> torch.Tensor:
-    """`op_name` over `x`, one launch per feature chunk (`_feature_chunk`), all
-    with the same plan; the first `rows` rows of each, joined on the feature
-    axis. `split` and `cat` differentiate to each other, so on the native path
-    each chunk's backward is the other op on that chunk."""
+    """`op_name` over `x`: the first `rows` rows of the kernel output, one
+    launch per feature chunk (`_feature_chunk`), all with the same plan.
+
+    A split call runs every launch first, then joins the chunks' first `rows`
+    rows on the feature axis. An output of at most `_SEG_SLICE_BYTES` is one
+    ``torch.cat``. A larger one is preallocated and filled one row block of at
+    most `_SEG_SLICE_BYTES` at a time (`cat_into`): each block is a device
+    ``torch.cat`` of the chunks' rows ``r0:r1`` into a new tensor of at most
+    2^29 bytes, copied into the contiguous block ``out[r0:r1]``.
+
+    - No ``cat`` builds more than 2^29 bytes: at LNC=1 on trn2 a device
+      ``cat`` into an output past 2^32 bytes writes to wrong places, its
+      inputs included (#150, aws-neuron/aws-neuron-sdk#1502).
+    - No copy writes a column slice of the output. That was 520x slower than
+      0.18.0's single ``cat`` (17 s against 32.8 ms for the forced split
+      4096-atom gather, window 9 on #152); in window 9's aten probe the
+      row-block cats joined the same chunks in 30 ms at LNC=2 and 38 ms at
+      LNC=1.
+    - The blocks are 2^29 bytes, not 2^31. With 2^31-byte blocks the forced
+      split 4096-atom gather took 1.17 s against 0.18.0's 32.2 ms: its 2 GiB
+      block allocations failed with NRT_RESOURCE and were retried, while an
+      earlier call's device tensors stayed pinned until the cyclic GC ran
+      (#154). With 2^29-byte blocks it takes 45 ms (1.40x) at LNC=2 and 63 ms
+      at LNC=1, exact (window 10 on #152).
+    - All chunk outputs are alive until the join, so peak device memory is
+      the output plus every chunk (as in 0.18.0) plus one row block.
+
+    The copies move bits, so the result is bitwise equal to one launch.
+
+    The split path is not differentiable through autograd tracking (the
+    in-place copies would record one CopySlices node per block). The callers
+    run it inside `_SegmentSumFn` / `_GatherFn` on every route, the native
+    one included, whose backward is the other op's (split) launch."""
     f = int(x.shape[1])
     w = _feature_chunk(plan.num_edges, plan.num_segments, f)
     if w < 1:
         raise NotImplementedError(f"trnsparse {op_name}: one feature column exceeds a launch")
     if w >= f:
         return _d.nki_segment_op(op_name, x, plan)[:rows]
-    rb = max(1, _SEG_SLICE_BYTES // (f * x.element_size()))
-    blocks = [r.split(w, dim=1) for r in x.split(rb, dim=0)]
-    parts = []
-    for j in range(len(blocks[0])):
-        c = torch.cat([b[j] for b in blocks]) if len(blocks) > 1 else blocks[0][j].contiguous()
-        parts.append(_d.nki_segment_op(op_name, c, plan)[:rows])
-    return torch.cat(parts, dim=1)
+    parts = [
+        _d.nki_segment_op(op_name, _column_block(x, c0, min(c0 + w, f)), plan)[:rows]
+        for c0 in range(0, f, w)
+    ]
+    if rows * f * parts[0].element_size() <= _SEG_SLICE_BYTES:
+        return torch.cat(parts, dim=1)
+    return cat_into(parts[0].new_empty((rows, f)), parts, 1, _SEG_SLICE_BYTES)
 
 
 def _kernel_segment_sum(m: torch.Tensor, plan: SegmentPlan) -> torch.Tensor:
@@ -453,7 +507,8 @@ def _kernel_gather(h: torch.Tensor, plan: SegmentPlan) -> torch.Tensor:
 
 
 class _SegmentSumFn(torch.autograd.Function):
-    """segment_sum on the pytorch / XLA / simulator routes; backward = gather."""
+    """segment_sum on the pytorch / XLA / simulator routes and for split calls
+    on the native route; backward = gather."""
 
     @staticmethod
     def forward(ctx, m, idx, n, plan, kernel):
@@ -471,7 +526,8 @@ class _SegmentSumFn(torch.autograd.Function):
 
 
 class _GatherFn(torch.autograd.Function):
-    """gather on the pytorch / XLA / simulator routes; backward = segment_sum."""
+    """gather on the pytorch / XLA / simulator routes and for split calls on
+    the native route; backward = segment_sum."""
 
     @staticmethod
     def forward(ctx, h, idx, plan, kernel):
@@ -563,7 +619,7 @@ def segment_sum(
         p = _check_plan(plan, e, n) if plan is not None else _plan_for(idx, n)
         x = _kernel_dtype_in(m2).contiguous()
         try:
-            if _d._native_path():
+            if _d._native_path() and _one_launch(e, n, f):
                 out = _kernel_segment_sum(x, p)
             else:
                 out = _SegmentSumFn.apply(x, idx, n, p, True)
@@ -609,7 +665,7 @@ def gather(
         p = _check_plan(plan, e, n) if plan is not None else _plan_for(idx, n)
         x = _kernel_dtype_in(h2).contiguous()
         try:
-            if _d._native_path():
+            if _d._native_path() and _one_launch(e, n, f):
                 out = _kernel_gather(x, p)
             else:
                 out = _GatherFn.apply(x, idx, p, True)
