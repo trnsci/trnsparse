@@ -479,6 +479,16 @@ def _kernel_launches(op_name: str, x: torch.Tensor, plan: SegmentPlan, rows: int
 
     The copies move bits, so the result is bitwise equal to one launch.
 
+    No kernel result is bound to a local of a frame that is on the stack
+    during a launch: here, in `nki_segment_op`, in `segment_sum` / `gather`
+    and in the backwards. The chunks reach `_join_chunks` as an argument,
+    and its frame is never on a launch stack. A launch that traces a kernel
+    can leave its frames alive in a reference cycle until the cyclic GC
+    runs, and a frame that outlives its call keeps its caller's frame, so
+    every frame below it keeps its locals: on trn2 with nki 0.7.0 that held
+    9.5 GB after one split 4096-atom gather (#154). The launch's own
+    operands and result stay with the op layer's frames until then.
+
     The split path is not differentiable through autograd tracking (the
     in-place copies would record one CopySlices node per block). The callers
     run it inside `_SegmentSumFn` / `_GatherFn` on every route, the native
@@ -489,10 +499,18 @@ def _kernel_launches(op_name: str, x: torch.Tensor, plan: SegmentPlan, rows: int
         raise NotImplementedError(f"trnsparse {op_name}: one feature column exceeds a launch")
     if w >= f:
         return _d.nki_segment_op(op_name, x, plan)[:rows]
-    parts = [
-        _d.nki_segment_op(op_name, _column_block(x, c0, min(c0 + w, f)), plan)[:rows]
-        for c0 in range(0, f, w)
-    ]
+    return _join_chunks(
+        [
+            _d.nki_segment_op(op_name, _column_block(x, c0, min(c0 + w, f)), plan)[:rows]
+            for c0 in range(0, f, w)
+        ],
+        rows,
+        f,
+    )
+
+
+def _join_chunks(parts: list[torch.Tensor], rows: int, f: int) -> torch.Tensor:
+    """The split call's chunks joined on the feature axis (see `_kernel_launches`)."""
     if rows * f * parts[0].element_size() <= _SEG_SLICE_BYTES:
         return torch.cat(parts, dim=1)
     return cat_into(parts[0].new_empty((rows, f)), parts, 1, _SEG_SLICE_BYTES)
@@ -521,8 +539,14 @@ class _SegmentSumFn(torch.autograd.Function):
     def backward(ctx, grad):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None
-        g = _GatherFn.apply(grad.contiguous(), ctx.idx, ctx.plan, ctx.kernel)
-        return g, None, None, None, None
+        # The result is not bound to a local (#154, see `_kernel_launches`).
+        return (
+            _GatherFn.apply(grad.contiguous(), ctx.idx, ctx.plan, ctx.kernel),
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 class _GatherFn(torch.autograd.Function):
@@ -540,8 +564,13 @@ class _GatherFn(torch.autograd.Function):
     def backward(ctx, grad):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None
-        g = _SegmentSumFn.apply(grad.contiguous(), ctx.idx, ctx.n, ctx.plan, ctx.kernel)
-        return g, None, None, None
+        # The result is not bound to a local (#154, see `_kernel_launches`).
+        return (
+            _SegmentSumFn.apply(grad.contiguous(), ctx.idx, ctx.n, ctx.plan, ctx.kernel),
+            None,
+            None,
+            None,
+        )
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -619,11 +648,10 @@ def segment_sum(
         p = _check_plan(plan, e, n) if plan is not None else _plan_for(idx, n)
         x = _kernel_dtype_in(m2).contiguous()
         try:
+            # The result is not bound to a local (#154, see `_kernel_launches`).
             if _d._native_path() and _one_launch(e, n, f):
-                out = _kernel_segment_sum(x, p)
-            else:
-                out = _SegmentSumFn.apply(x, idx, n, p, True)
-            return out.to(m.dtype).reshape((n,) + rest)
+                return _kernel_segment_sum(x, p).to(m.dtype).reshape((n,) + rest)
+            return _SegmentSumFn.apply(x, idx, n, p, True).to(m.dtype).reshape((n,) + rest)
         except Exception:
             if _d._REQUIRE_NKI:
                 raise
@@ -665,11 +693,10 @@ def gather(
         p = _check_plan(plan, e, n) if plan is not None else _plan_for(idx, n)
         x = _kernel_dtype_in(h2).contiguous()
         try:
+            # The result is not bound to a local (#154, see `_kernel_launches`).
             if _d._native_path() and _one_launch(e, n, f):
-                out = _kernel_gather(x, p)
-            else:
-                out = _GatherFn.apply(x, idx, p, True)
-            return out.to(h.dtype).reshape((e,) + rest)
+                return _kernel_gather(x, p).to(h.dtype).reshape((e,) + rest)
+            return _GatherFn.apply(x, idx, p, True).to(h.dtype).reshape((e,) + rest)
         except Exception:
             if _d._REQUIRE_NKI:
                 raise
