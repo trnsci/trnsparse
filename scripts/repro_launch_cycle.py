@@ -152,6 +152,14 @@ def summarize(path: str) -> None:
                 f"{r['finished_frames']} frames kept, {gb(r['held_bytes'])} GB in their "
                 f"locals, allocated {gb(r['allocated'])} GB"
             )
+        elif "error" in r:
+            print(
+                lnc,
+                sec,
+                r.get("sha"),
+                f"call {r.get('call', r.get('one_launch_call'))}:",
+                r["error"],
+            )
         elif "one_launch_call" in r:
             print(
                 f"{lnc} gather {r['sha']} one launch: {r['ms']} ms, "
@@ -646,7 +654,11 @@ def section_gather():
     # the window-10 retry condition.
     for call in range(1, ARGS.one_launch_first + 1):
         seg._SEG_MAX_BYTES = default_max
-        row = timed_call({**base, "seg_max_bytes": default_max, "one_launch_call": call})
+        row = {**base, "seg_max_bytes": default_max, "one_launch_call": call}
+        try:
+            timed_call(row)
+        except Exception as exc:  # noqa: BLE001 - a device failure is a result
+            row["error"] = f"{type(exc).__name__}: {exc}"[:300]
         gc.collect()
         row["allocated"], row["reserved"] = _mem()
         emit(row)
@@ -657,7 +669,13 @@ def section_gather():
     refs = {}
     try:
         for call in range(1, ARGS.calls + 1):
-            row = timed_call({**base, "call": call}, refs, f"output{call}")
+            row = {**base, "call": call}
+            try:
+                timed_call(row, refs, f"output{call}")
+            except Exception as exc:  # noqa: BLE001 - a device failure is a result
+                row["error"] = f"{type(exc).__name__}: {exc}"[:300]
+                emit(row)
+                break
             row.update(_report({f"output{call}": refs[f"output{call}"]}, before))
             emit(row)
     finally:
