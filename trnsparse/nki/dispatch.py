@@ -2625,21 +2625,21 @@ def nki_segment_op(op_name: str, x: torch.Tensor, plan) -> torch.Tensor:
     """One `segment_sum_tiles` / `gather_rows` launch: fp32 `x` (2-D, contiguous)
     and `plan`'s tables. Returns the kernel's padded output on `x`'s device
     (`plan.rows_out` rows for the sum, the padded edge count for the gather);
-    the caller slices it. Raises on any kernel-path failure."""
+    the caller slices it. Raises on any kernel-path failure.
+
+    The result is never bound to a local here: a launch that traces can keep
+    this frame alive in a reference cycle (#154, `segment._kernel_launches`)."""
     kernel = getattr(_kernels, _SEGMENT_KERNELS[op_name])
     statics = plan.statics
     if _use_simulator():
         tables = plan.tables(None)
         _check_kernel_operands(op_name, (x, *tables))
         targs, kstat = _segment_kernel_args(op_name, x, tables, statics)
-        out = nki.simulate(kernel)(*(_sim_np(t) for t in targs), *kstat)
-        return _sim_torch(out, x.device)
+        return _sim_torch(nki.simulate(kernel)(*(_sim_np(t) for t in targs), *kstat), x.device)
     if _get_dispatch_path() == "native":
         orig = x.device
         dev = _kernel_device(x)
-        args = (x.to(dev), *plan.tables(dev))
-        out = _get_native_ops()[op_name](*args, *statics)
-        return out.to(orig)
+        return _get_native_ops()[op_name](x.to(dev), *plan.tables(dev), *statics).to(orig)
     xs, orig = _to_xla(x, *plan.tables(None))
     _check_kernel_operands(op_name, xs)
     targs, kstat = _segment_kernel_args(op_name, xs[0], xs[1:], statics)
