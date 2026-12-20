@@ -9,6 +9,7 @@ the CPU, so these run in the default `pytest -m "not neuron"` job on any
 host.
 """
 
+import gc
 import importlib.util
 import itertools
 import os
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import types
 import warnings
+import weakref
 
 import pytest
 import torch
@@ -1851,3 +1853,159 @@ class TestNativeSegmentOps:
         ge[200:] = float("nan")  # padding rows of a gather cotangent are never read
         (gh, *rest) = _native._gather_rows_backward(Ctx, ge)
         torch.testing.assert_close(gh, torch.zeros(30, 6).index_add(0, idx, ge[:200]))
+
+
+# ── Launch frames kept alive by a trace cycle (#154) ─────────────────────────
+#
+# On trn2 with SDK 2.33.1 (nki 0.7.0), the first call of a kernel per shape
+# traced it, and the trace left its own frame in a reference cycle: the
+# per-core tracing context kept the frontend frame that held the context.
+# A frame that outlives its call keeps its caller's frame (f_back), so every
+# frame on the stack of that launch kept its locals until the cyclic GC ran:
+# 9.5 GB after one split 4096-atom gather (window 10 on #152). nki 0.8.0
+# resets that reference when tracing ends. These tests put the same cycle
+# into the kernel stand-ins (below the real custom-op layer, as on the
+# device) and check that no frame of trnsparse's keeps a kernel result, the
+# joined output or a gradient alive through it. The traced launch's own
+# operands and result stay with the op layer's frames (torch's custom-op
+# autograd wrappers bind the result) until the collector runs.
+
+_TRNSPARSE_DIR = os.path.dirname(trnsparse.__file__) + os.sep
+
+
+class _TraceContext:
+    """Stands in for nki 0.7.0's per-core tracing context."""
+
+
+def _trace_with_cycle():
+    # As nki 0.7.0's frontend: the context keeps this frame, which keeps the
+    # context (a local), so both outlive the call until the cyclic GC runs.
+    ctx = _TraceContext()
+    ctx.invocation_frame = sys._getframe()
+
+
+def _keep_ref(t, refs, traced):
+    refs.append((weakref.ref(t), traced))
+    return t
+
+
+def _traced_kernel(ref, results, operands, cycle):
+    """`ref` as a kernel stand-in that records weak references to its operand
+    and result; with `cycle`, its first call per operand shape traces with
+    `_trace_with_cycle`."""
+    shapes = set()
+
+    def kernel(x, *rest):
+        operands.append(weakref.ref(x))
+        traced = cycle and tuple(x.shape) not in shapes
+        if traced:
+            shapes.add(tuple(x.shape))
+            _trace_with_cycle()
+        # Not bound here: the stand-in's frame is kept by the cycle.
+        return _keep_ref(ref(x, *rest), results, traced)
+
+    return kernel
+
+
+def _kept_by_trnsparse_frames(refs) -> list[str]:
+    """`function.local` for each local of a finished trnsparse frame that holds
+    a tensor in `refs` (weak references), a view of one, or a list / tuple of them."""
+    live = {id(t) for t in (w() for w in refs) if t is not None}
+    hits = []
+    for obj in gc.get_objects():
+        # `type() is`, not isinstance: no attribute lookups on arbitrary objects.
+        if type(obj) is not types.FrameType or not obj.f_code.co_filename.startswith(
+            _TRNSPARSE_DIR
+        ):
+            continue
+        for name, v in obj.f_locals.items():
+            for t in v if type(v) in (list, tuple) else (v,):
+                if isinstance(t, torch.Tensor) and {id(t), id(t._base)} & live:
+                    hits.append(f"{obj.f_code.co_name}.{name}")
+    return hits
+
+
+@needs_custom_op
+class TestLaunchFrameCycles:
+    """#154 on the native path, on CPU: real custom ops, reference kernels."""
+
+    @pytest.mark.parametrize("cycle", [False, True], ids=["plain", "trace_cycle"])
+    @pytest.mark.parametrize("split", [False, True], ids=["one_launch", "split"])
+    @pytest.mark.parametrize("op", ["gather", "segment_sum"])
+    def test_no_result_outlives_the_call(self, cpu_native, monkeypatch, op, split, cycle):
+        from trnsparse import segment as seg
+
+        results, operands = [], []
+        for name, ref in (
+            ("_gather_rows_kernel", _ref_gather_rows_kernel),
+            ("_segment_sum_kernel", _ref_segment_sum_kernel),
+        ):
+            monkeypatch.setattr(kernels, name, _traced_kernel(ref, results, operands, cycle))
+        n, e, f = 216, 3000, 5120
+        if split:  # 2048 + 2048 + 1024 columns, joined in 700-row blocks
+            monkeypatch.setattr(seg, "_SEG_MAX_BYTES", seg._launch_rows(e, n) * 4 * 3000)
+            monkeypatch.setattr(seg, "_SEG_SLICE_BYTES", f * 4 * 700)
+        g = torch.Generator().manual_seed(154)
+        idx = torch.randint(0, n, (e,), generator=g)
+        plan = trnsparse.segment_plan(idx, n)
+        rows_in, rows_out = (n, e) if op == "gather" else (e, n)
+        x = torch.randn(rows_in, f, generator=g, requires_grad=True)
+        go = torch.randn(rows_out, f, generator=g)
+
+        def call(v):
+            if op == "gather":
+                return trnsparse.gather(v, idx, plan=plan)
+            return trnsparse.segment_sum(v, idx, n, plan=plan)
+
+        def kept():
+            return _kept_by_trnsparse_frames([w for w, _ in results] + extra)
+
+        gc.collect()
+        gc.disable()
+        try:
+            # Forward: the first call per chunk shape traces.
+            out = call(x.detach())
+            joined = weakref.ref(out if out._base is None else out._base)
+            del out
+            extra = [joined]
+            assert kept() == [], f"trnsparse frames keep kernel results alive: {kept()}"
+            # The untraced launches' results go at refcount zero, and so does
+            # a split call's joined output.
+            live = [(tuple(w().shape), t) for w, t in results if w() is not None]
+            assert all(t for _, t in live), live
+            if split:
+                assert joined() is None
+            # Backward (the forward no longer traces). With the cycle,
+            # torch.autograd.grad's own frame is on the backward's launch
+            # stack, so it keeps `out` and the gradient.
+            out = call(x)
+            (gx,) = torch.autograd.grad(out, x, go)
+            assert gx.shape == x.shape
+            extra += [weakref.ref(gx), weakref.ref(out if out._base is None else out._base)]
+            del out, gx
+            assert kept() == [], f"trnsparse frames keep kernel results alive: {kept()}"
+            assert len(results) == (9 if split else 3)
+            # One launch: `out` is a view of the forward's (untraced) result,
+            # kept by torch.autograd.grad's frame.
+            out_base = extra[-1]()
+            live = [
+                (tuple(w().shape), t) for w, t in results if w() is not None and w() is not out_base
+            ]
+            del out_base
+            assert all(t for _, t in live), live
+            if cycle:
+                assert sum(not t for _, t in results) == (5 if split else 1)
+            else:
+                # No cycle anywhere: nothing outlives the call.
+                assert live == [] and all(w() is None for w in extra)
+                assert all(w() is None for w in operands)
+            held = sum(w() is not None for w in operands)
+        finally:
+            gc.enable()
+        if cycle:
+            # The stand-in's cycle holds the traced launches' operands and
+            # results in the op layer's frames until the collector runs.
+            assert held > 0
+            gc.collect()
+            assert all(w() is None for w in operands)
+            assert all(w() is None for w, _ in results) and all(w() is None for w in extra)

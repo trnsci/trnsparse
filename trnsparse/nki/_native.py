@@ -608,22 +608,29 @@ def _save_segment(ctx, inputs, output):
     ctx.rows = x.shape[0]
 
 
+# The backwards return the other op's result without binding it to a local:
+# a launch that traces can keep the calling frame alive in a reference cycle
+# until the cyclic GC runs (#154, see `segment._kernel_launches`).
+_NO_TABLE_GRADS = (None,) * 7
+
+
 def _segment_sum_backward(ctx, grad):
     # d m[e] = dout[idx[e]]: the gather over the same plan.
+    if not ctx.needs_input_grad[0]:
+        return (None, *_NO_TABLE_GRADS)
     tables = ctx.saved_tensors
-    grad_m = None
-    if ctx.needs_input_grad[0]:
-        grad_m = gather_rows(grad.contiguous(), *tables, *ctx.statics)[: ctx.rows]
-    return grad_m, None, None, None, None, None, None, None
+    return (gather_rows(grad.contiguous(), *tables, *ctx.statics)[: ctx.rows], *_NO_TABLE_GRADS)
 
 
 def _gather_rows_backward(ctx, grad):
     # d h[i] = sum of dout[e] over idx[e] == i: the segment sum over the same plan.
+    if not ctx.needs_input_grad[0]:
+        return (None, *_NO_TABLE_GRADS)
     tables = ctx.saved_tensors
-    grad_h = None
-    if ctx.needs_input_grad[0]:
-        grad_h = segment_sum_tiles(grad.contiguous(), *tables, *ctx.statics)[: ctx.rows]
-    return grad_h, None, None, None, None, None, None, None
+    return (
+        segment_sum_tiles(grad.contiguous(), *tables, *ctx.statics)[: ctx.rows],
+        *_NO_TABLE_GRADS,
+    )
 
 
 segment_sum_tiles.register_autograd(_segment_sum_backward, setup_context=_save_segment)

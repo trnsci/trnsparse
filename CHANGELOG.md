@@ -15,6 +15,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   LNC 2 and 1. The remaining rules match that run case for case (21 xfailed,
   0 XPASS).
 
+### Fixed
+
+- **`segment_sum` / `gather` keep no kernel result in a launch frame's locals
+  (#154).** A launch that traces a kernel can keep its frames alive in a
+  reference cycle until the cyclic GC runs. On Trn2 with SDK 2.33.1, nki
+  0.7.0's tracer context kept the frontend frame that held it. A frame that
+  outlives its call keeps its caller's frame, so every frame on that launch's
+  stack kept its locals. After the first forced-split 4096-atom `gather`,
+  that was 9.5 GB of device tensors, and the next call's 2 GiB blocks failed
+  with `NRT_RESOURCE` and were retried (window 10 on #152). 6.6 GB of it was
+  held only by trnsparse's own locals: the joined output (`gather` /
+  `segment_sum`) and the chunk whose launch did not trace
+  (`_kernel_launches`). `nki_segment_op` also held the traced chunks, and the
+  register_autograd backwards bound their results the same way. None of
+  those locals remain, so these results go at refcount zero. The traced
+  launches' own operands and results stay with the op layer's frames until a
+  collection: about 2.95 GB at that shape under nki 0.7.0. nki 0.8.0 (the
+  `[torchneuron]` floor) resets that frame reference when tracing ends.
+  trnsparse itself creates no reference cycle on these paths. A CPU test
+  covers both cases: plain launches, and launches whose first call per shape
+  leaves the same cycle inside the custom op.
+
+### Added
+
+- `scripts/repro_launch_cycle.py` (#154): a device check of whether kernel
+  launches keep device tensors alive until the cyclic GC runs. It covers a
+  minimal `@nki.jit` kernel (direct and as an `nki_op`), and trnsparse's
+  forced-split `gather` over two consecutive calls. Per call it reports time,
+  `NRT_RESOURCE` lines, device memory, the frames kept and the bytes they hold.
+  `--tree` runs it on another checkout; `--emulate-trace-cycle` adds nki
+  0.7.0's cycle. `--device cpu` checks the plumbing on the host.
+
 ## [0.19.0] — 2026-12-11
 
 ### Changed
